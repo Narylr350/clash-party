@@ -1,191 +1,438 @@
 import { randomBytes } from 'crypto'
-import { createServer, type IncomingMessage, type ServerResponse } from 'http'
-import { app } from 'electron'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
-import { getAppConfig, patchAppConfig } from '../config'
+import * as z from 'zod/v4'
+import { app } from 'electron'
 import { DEFAULT_MCP_PORT } from '../../shared/appConfig'
+import {
+  getAppConfig,
+  patchAppConfig,
+  getControledMihomoConfig,
+  getCurrentProfileItem,
+  getProfileConfig
+} from '../config'
+import { invokeIpcHandler, ipcHandlerRequiresConfirmation, mcpCapabilities } from '../utils/ipc'
 import { createLogger } from '../utils/logger'
+import { mainWindow } from '../window'
 import { registerTools } from './tools'
-
-const mcpLogger = createLogger('Mcp')
+import { hasValidBearerToken, isLoopbackAddress } from './security'
 
 const MCP_PATH = '/mcp'
-const MAX_BODY_BYTES = 1024 * 1024
+const MAX_REQUEST_BYTES = 1024 * 1024
+const mcpLogger = createLogger('MCP')
+const sensitiveStateKey = /(?:password|token|secret|privateKey|authToken|authentication)/i
+const noArgs = z.tuple([])
+const optionalBoolean = z.tuple([z.boolean().optional()])
+const optionalString = z.tuple([z.string().min(1).optional()])
+const stringArg = z.tuple([z.string().min(1)])
+const objectArg = z.tuple([z.record(z.string(), z.unknown())])
+const twoStrings = z.tuple([z.string().min(1), z.string().min(1)])
+const profileItemArg = z.tuple([
+  z.record(z.string(), z.unknown()),
+  z.record(z.string(), z.unknown()).optional()
+])
+const overrideContentArgs = z.tuple([z.string().min(1), z.enum(['js', 'yaml']), z.string()])
+const overrideReadArgs = z.tuple([z.string().min(1), z.enum(['js', 'yaml', 'log'])])
+const proxyDelayArgs = z.tuple([
+  z.string().min(1),
+  z.string().min(1).optional(),
+  z.string().min(1).optional()
+])
+const groupDelayArgs = z.tuple([z.string().min(1), z.string().min(1).optional()])
+type FrontendRefreshChannel =
+  | 'appConfigUpdated'
+  | 'controledMihomoConfigUpdated'
+  | 'profileConfigUpdated'
+  | 'groupsUpdated'
+  | 'rulesUpdated'
+  | 'localConfigUpdated'
+  | 'overrideConfigUpdated'
+  | 'proxyProvidersUpdated'
+  | 'ruleProvidersUpdated'
 
-let httpServer: ReturnType<typeof createServer> | null = null
-let activePort = 0
-let activeToken = ''
-
-function createMcpServer(): McpServer {
-  const server = new McpServer({ name: 'clash-party', version: app.getVersion() })
-  registerTools(server)
-  return server
+const frontendRefreshChannels: Partial<Record<string, FrontendRefreshChannel[]>> = {
+  patchAppConfig: ['appConfigUpdated'],
+  patchControledMihomoConfig: ['controledMihomoConfigUpdated'],
+  setProfileStr: ['localConfigUpdated', 'groupsUpdated', 'rulesUpdated'],
+  addProfileItem: ['profileConfigUpdated'],
+  removeProfileItem: ['profileConfigUpdated'],
+  updateProfileItem: ['profileConfigUpdated'],
+  changeCurrentProfile: ['profileConfigUpdated', 'groupsUpdated', 'rulesUpdated'],
+  addOverrideItem: ['overrideConfigUpdated'],
+  removeOverrideItem: ['overrideConfigUpdated'],
+  updateOverrideItem: ['overrideConfigUpdated'],
+  setOverride: ['overrideConfigUpdated'],
+  setRuleStr: ['rulesUpdated', 'localConfigUpdated'],
+  mihomoRulesDisable: ['rulesUpdated'],
+  mihomoUpdateProxyProviders: ['proxyProvidersUpdated', 'groupsUpdated'],
+  mihomoUpdateRuleProviders: ['ruleProvidersUpdated', 'rulesUpdated'],
+  mihomoChangeProxy: ['groupsUpdated'],
+  mihomoUnfixedProxy: ['groupsUpdated'],
+  patchMihomoConfig: ['groupsUpdated', 'rulesUpdated'],
+  mihomoHotReloadConfig: ['groupsUpdated', 'rulesUpdated'],
+  mihomoSmartGroupWeights: ['groupsUpdated'],
+  mihomoSmartFlushCache: ['groupsUpdated']
 }
 
-function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+const mcpArgumentSchemas = {
+  getAppConfig: optionalBoolean,
+  patchAppConfig: objectArg,
+  getControledMihomoConfig: optionalBoolean,
+  patchControledMihomoConfig: objectArg,
+  setControlDns: z.tuple([z.boolean(), z.string().min(1).optional()]),
+  getProfileConfig: optionalBoolean,
+  getCurrentProfileItem: noArgs,
+  getProfileItem: optionalString,
+  getProfileStr: optionalString,
+  getProfileImportInfo: objectArg,
+  setProfileStr: twoStrings,
+  addProfileItem: profileItemArg,
+  removeProfileItem: stringArg,
+  updateProfileItem: profileItemArg,
+  changeCurrentProfile: stringArg,
+  getOverrideConfig: optionalBoolean,
+  getOverrideItem: optionalString,
+  addOverrideItem: objectArg,
+  removeOverrideItem: stringArg,
+  updateOverrideItem: objectArg,
+  getOverride: overrideReadArgs,
+  setOverride: overrideContentArgs,
+  getRuntimeConfig: noArgs,
+  getRuntimeConfigStr: noArgs,
+  getRuleStr: stringArg,
+  setRuleStr: twoStrings,
+  getLocalConfig: noArgs,
+  getLocalNode: optionalString,
+  getLocalProxyGroup: optionalString,
+  getLocalRulesEditor: noArgs,
+  previewLocalConfig: noArgs,
+  mihomoVersion: noArgs,
+  mihomoCloseConnection: stringArg,
+  mihomoCloseAllConnections: optionalString,
+  mihomoRules: noArgs,
+  mihomoRulesDisable: objectArg,
+  mihomoProxies: noArgs,
+  mihomoGroups: optionalBoolean,
+  mihomoProxyProviders: noArgs,
+  mihomoUpdateProxyProviders: stringArg,
+  mihomoRuleProviders: noArgs,
+  mihomoUpdateRuleProviders: stringArg,
+  mihomoChangeProxy: twoStrings,
+  mihomoUnfixedProxy: stringArg,
+  mihomoProxyDelay: proxyDelayArgs,
+  mihomoGroupDelay: groupDelayArgs,
+  patchMihomoConfig: objectArg,
+  mihomoHotReloadConfig: noArgs,
+  mihomoSmartGroupWeights: stringArg,
+  mihomoSmartFlushCache: optionalString,
+  restartCore: noArgs
+} as const
+
+function getMcpCapabilityMetadata(): Array<{
+  name: string
+  kind: 'async' | 'sync'
+  requiresConfirmation: boolean
+  inputSchema: Record<string, unknown>
+}> {
+  return mcpCapabilities.map((capability) => ({
+    ...capability,
+    inputSchema: z.toJSONSchema(
+      mcpArgumentSchemas[capability.name as keyof typeof mcpArgumentSchemas]
+    ) as Record<string, unknown>
+  }))
+}
+
+let server: ReturnType<typeof createServer> | null = null
+let activeConfigKey = ''
+let syncPromise = Promise.resolve()
+
+function parsePort(value: number | string | undefined): number {
+  const port = Number(value)
+  return Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : DEFAULT_MCP_PORT
+}
+
+function jsonRpcError(res: ServerResponse, status: number, message: string): void {
   if (res.headersSent) return
-  res.writeHead(status, { 'Content-Type': 'application/json' })
-  res.end(JSON.stringify(payload))
+  res.writeHead(status, { 'content-type': 'application/json' })
+  res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32000, message }, id: null }))
 }
 
-function readJsonBody(req: IncomingMessage): Promise<unknown> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = []
-    let size = 0
-    req.on('data', (chunk: Buffer) => {
-      size += chunk.length
-      if (size > MAX_BODY_BYTES) {
-        reject(new Error('request body too large'))
-        req.destroy()
-        return
-      }
-      chunks.push(chunk)
-    })
-    req.on('end', () => {
-      if (chunks.length === 0) {
-        resolve(undefined)
-        return
-      }
-      try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')))
-      } catch (e) {
-        reject(e)
-      }
-    })
-    req.on('error', reject)
-  })
+function checkRequest(req: IncomingMessage, token: string): string | undefined {
+  if (!isLoopbackAddress(req.socket.remoteAddress)) return 'MCP only accepts loopback connections'
+  if (!hasValidBearerToken(req.headers.authorization, token)) return 'Invalid MCP bearer token'
+  const length = Number(req.headers['content-length'])
+  if (Number.isFinite(length) && length > MAX_REQUEST_BYTES) return 'MCP request is too large'
+  return undefined
 }
 
-function isAuthorized(req: IncomingMessage): boolean {
-  return req.headers.authorization === `Bearer ${activeToken}`
-}
-
-async function handleMcpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-  if (req.method !== 'POST') {
-    sendJson(res, 405, {
-      jsonrpc: '2.0',
-      error: { code: -32000, message: 'Method not allowed.' },
-      id: null
-    })
-    return
+async function readRequestBody(req: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = []
+  let size = 0
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    size += buffer.length
+    if (size > MAX_REQUEST_BYTES) throw new Error('MCP request is too large')
+    chunks.push(buffer)
   }
-  if (!isAuthorized(req)) {
-    sendJson(res, 401, {
-      jsonrpc: '2.0',
-      error: { code: -32001, message: 'Unauthorized' },
-      id: null
-    })
-    return
-  }
-
-  let body: unknown
+  const raw = Buffer.concat(chunks).toString('utf8')
+  if (!raw) return undefined
   try {
-    body = await readJsonBody(req)
-  } catch (e) {
-    const message = e instanceof Error ? e.message : String(e)
-    sendJson(res, 400, {
-      jsonrpc: '2.0',
-      error: { code: -32700, message: `Invalid request body: ${message}` },
-      id: null
-    })
-    return
-  }
-
-  // 无状态模式：每个请求使用独立的 server + transport，避免请求 ID 冲突
-  const server = createMcpServer()
-  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined })
-  res.on('close', () => {
-    void transport.close()
-    void server.close()
-  })
-
-  try {
-    await server.connect(transport)
-    await transport.handleRequest(req, res, body)
-  } catch (e) {
-    mcpLogger.error('Failed to handle MCP request', e)
-    sendJson(res, 500, {
-      jsonrpc: '2.0',
-      error: { code: -32603, message: 'Internal server error' },
-      id: null
-    })
+    return JSON.parse(raw) as unknown
+  } catch {
+    throw new Error('MCP request body is not valid JSON')
   }
 }
 
-async function startMcpServer(port: number, token: string): Promise<void> {
-  stopMcpServer()
-  const server = createServer((req, res) => {
-    if (!(req.url ?? '').startsWith(MCP_PATH)) {
-      sendJson(res, 404, {
-        jsonrpc: '2.0',
-        error: { code: -32000, message: 'Not found' },
-        id: null
-      })
-      return
+function serializeToolResult(value: unknown): {
+  content: [{ type: 'text'; text: string }]
+  structuredContent: { result: unknown }
+} {
+  const isVoidResult = value === undefined
+  const output = isVoidResult ? { success: true } : value
+  let text: string
+  try {
+    text = isVoidResult ? 'success' : (JSON.stringify(output, null, 2) ?? 'null')
+  } catch {
+    text = String(value)
+  }
+  if (text.length > MAX_REQUEST_BYTES) text = `${text.slice(0, MAX_REQUEST_BYTES)}\n...[truncated]`
+  return {
+    content: [{ type: 'text', text }],
+    structuredContent: { result: output }
+  }
+}
+
+function redactSensitiveState(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(redactSensitiveState)
+  if (!value || typeof value !== 'object') return value
+
+  return Object.fromEntries(
+    Object.entries(value).map(([key, child]) => [
+      key,
+      sensitiveStateKey.test(key) ? '[redacted]' : redactSensitiveState(child)
+    ])
+  )
+}
+
+function refreshFrontend(method: string): void {
+  const channels = frontendRefreshChannels[method]
+  if (!channels) return
+  const window = mainWindow
+  if (!window || window.isDestroyed() || window.webContents.isDestroyed()) return
+  for (const channel of channels) {
+    try {
+      window.webContents.send(channel)
+    } catch (error) {
+      mcpLogger.warn(`Failed to refresh frontend channel ${channel} after MCP operation`, error)
     }
-    void handleMcpRequest(req, res)
+  }
+}
+
+export function createMcpServer(): McpServer {
+  const mcp = new McpServer(
+    { name: 'mihomo-party', version: app.getVersion() },
+    { capabilities: { tools: {}, resources: {} }, maxToolInputElements: 10000 }
+  )
+
+  mcp.registerTool(
+    'list_capabilities',
+    {
+      title: 'List Clash Party capabilities',
+      description: 'List the read, write, and operational capabilities available through MCP.',
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }
+    },
+    async () => serializeToolResult(getMcpCapabilityMetadata())
+  )
+
+  mcp.registerTool(
+    'get_state',
+    {
+      title: 'Read Clash Party state',
+      description: 'Read the app, Mihomo, profile, and current profile state in one call.',
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }
+    },
+    async () =>
+      serializeToolResult({
+        app: redactSensitiveState(await getAppConfig()),
+        mihomo: redactSensitiveState(await getControledMihomoConfig()),
+        profiles: redactSensitiveState(await getProfileConfig()),
+        currentProfile: redactSensitiveState(await getCurrentProfileItem())
+      })
+  )
+
+  mcp.registerTool(
+    'restart_core',
+    {
+      title: 'Restart Mihomo core',
+      description: 'Perform the same full core restart used by the Clash Party UI.',
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }
+    },
+    async () => {
+      const result = await invokeIpcHandler('restartCore', [])
+      refreshFrontend('restartCore')
+      return serializeToolResult(result)
+    }
+  )
+
+  mcp.registerTool(
+    'call',
+    {
+      title: 'Call Clash Party capability',
+      description:
+        'Call any listed Clash Party capability. Set confirm=true for operations marked requiresConfirmation.',
+      inputSchema: {
+        method: z.string().min(1),
+        args: z.array(z.unknown()).default([]),
+        confirm: z.boolean().default(false)
+      }
+    },
+    async ({ method, args, confirm }) => {
+      if (!mcpCapabilities.some((capability) => capability.name === method)) {
+        throw new Error(`Unknown IPC capability: ${method}`)
+      }
+      if (ipcHandlerRequiresConfirmation(method) && !confirm) {
+        throw new Error(`Capability ${method} requires confirm=true`)
+      }
+      const result = await invokeIpcHandler(method, validateMcpArgs(method, args))
+      refreshFrontend(method)
+      return serializeToolResult(result)
+    }
+  )
+
+  mcp.registerResource(
+    'capabilities',
+    'mihomo-party://capabilities',
+    { description: 'Available Clash Party MCP capabilities', mimeType: 'application/json' },
+    async (uri) => ({
+      contents: [{ uri: uri.href, text: JSON.stringify(getMcpCapabilityMetadata(), null, 2) }]
+    })
+  )
+
+  registerTools(mcp)
+  return mcp
+}
+
+function validateMcpArgs(method: string, args: unknown[]): unknown[] {
+  const schema = mcpArgumentSchemas[method as keyof typeof mcpArgumentSchemas]
+  if (!schema) throw new Error(`No MCP argument schema is defined for ${method}`)
+  const result = schema.safeParse(args)
+  if (!result.success) {
+    throw new Error(`Invalid arguments for ${method}: ${result.error.message}`)
+  }
+  return result.data as unknown[]
+}
+
+async function handleRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  token: string
+): Promise<void> {
+  const error = checkRequest(req, token)
+  if (error) {
+    jsonRpcError(res, error.startsWith('Invalid') ? 401 : 403, error)
+    return
+  }
+  if (req.url !== MCP_PATH) {
+    jsonRpcError(res, 404, 'Not found')
+    return
+  }
+  if (req.method !== 'POST') {
+    res.writeHead(405, { allow: 'POST' })
+    res.end('Method Not Allowed')
+    return
+  }
+
+  const mcp = createMcpServer()
+  const transport = new StreamableHTTPServerTransport({
+    sessionIdGenerator: undefined,
+    enableJsonResponse: true
+  })
+  try {
+    const body = await readRequestBody(req)
+    await mcp.connect(transport)
+    await transport.handleRequest(req, res, body)
+  } catch (error) {
+    mcpLogger.warn('MCP request failed', error)
+    jsonRpcError(res, 500, 'MCP request failed')
+  } finally {
+    await transport.close().catch(() => undefined)
+    await mcp.close().catch(() => undefined)
+  }
+}
+
+export async function startMcpServer(config: IAppConfig): Promise<void> {
+  if (server) return
+
+  const token = config.mcpToken?.trim()
+  if (!token) throw new Error('MCP token must be configured before enabling the server')
+  const port = parsePort(config.mcpPort)
+  const url = `http://127.0.0.1:${port}${MCP_PATH}`
+
+  const nextServer = createServer((req, res) => {
+    void handleRequest(req, res, token)
+  })
+  nextServer.on('error', (error) => {
+    mcpLogger.warn('MCP server error', error)
   })
   await new Promise<void>((resolve, reject) => {
-    const onError = (e: Error): void => reject(e)
-    server.once('error', onError)
-    server.listen(port, '127.0.0.1', () => {
-      server.removeListener('error', onError)
-      resolve()
-    })
-  })
-  server.on('error', (e) => mcpLogger.error('MCP server error', e))
-  httpServer = server
-  activePort = port
-  activeToken = token
-  mcpLogger.info(`MCP server listening at http://127.0.0.1:${port}${MCP_PATH}`)
-}
-
-export function stopMcpServer(): void {
-  if (httpServer) {
-    httpServer.close()
-    httpServer.closeAllConnections()
-    httpServer = null
-  }
-  activePort = 0
-  activeToken = ''
-}
-
-export function getMcpStatus(): { running: boolean; port: number; token: string } {
-  return { running: httpServer !== null, port: activePort, token: activeToken }
-}
-
-let syncQueue: Promise<void> = Promise.resolve()
-
-export function syncMcpServer(): Promise<void> {
-  syncQueue = syncQueue.then(doSyncMcpServer).catch((e) => {
-    mcpLogger.error('Failed to sync MCP server', e)
-  })
-  return syncQueue
-}
-
-async function doSyncMcpServer(): Promise<void> {
-  const config = await getAppConfig()
-  const enabled = config.mcpEnabled !== false
-  const port =
-    Number.isInteger(config.mcpPort) && (config.mcpPort as number) > 0
-      ? (config.mcpPort as number)
-      : DEFAULT_MCP_PORT
-
-  if (!enabled) {
-    if (httpServer) {
-      stopMcpServer()
-      mcpLogger.info('MCP server stopped')
+    const onError = (error: Error): void => {
+      nextServer.removeListener('listening', onListening)
+      reject(error)
     }
+    const onListening = (): void => {
+      nextServer.removeListener('error', onError)
+      resolve()
+    }
+    nextServer.once('error', onError)
+    nextServer.once('listening', onListening)
+    nextServer.listen(port, '127.0.0.1')
+  }).catch((error) => {
+    nextServer.close()
+    throw error
+  })
+  server = nextServer
+  await mcpLogger.info(`MCP server listening at ${url}`)
+}
+
+export async function stopMcpServer(): Promise<void> {
+  const activeServer = server
+  server = null
+  activeConfigKey = ''
+  if (!activeServer) return
+  await new Promise<void>((resolve) => activeServer.close(() => resolve()))
+}
+
+async function reconcileMcpServer(config: IAppConfig): Promise<void> {
+  if (config.mcpEnabled === false) {
+    await stopMcpServer()
     return
   }
 
-  let token = config.mcpToken ?? ''
+  const port = parsePort(config.mcpPort)
+  let token = config.mcpToken?.trim()
   if (!token) {
     token = randomBytes(24).toString('base64url')
     await patchAppConfig({ mcpToken: token })
+    config = { ...config, mcpToken: token }
   }
+  const configKey = `${port}\u0000${token ?? ''}`
+  if (server && activeConfigKey === configKey) return
 
-  if (httpServer && activePort === port && activeToken === token) return
-  await startMcpServer(port, token)
+  await stopMcpServer()
+  await startMcpServer(config)
+  activeConfigKey = configKey
+}
+
+export function syncMcpServer(config?: IAppConfig): Promise<void> {
+  syncPromise = syncPromise.then(
+    async () => reconcileMcpServer(config ?? (await getAppConfig())),
+    async () => reconcileMcpServer(config ?? (await getAppConfig()))
+  )
+  return syncPromise
+}
+
+export function getMcpStatus(): { running: boolean; port: number; token: string } {
+  const [port, token] = activeConfigKey.split('\u0000')
+  return { running: server !== null, port: server ? Number(port) : 0, token: token ?? '' }
 }

@@ -44,10 +44,11 @@ import {
   SysProxyStatus,
   TunStatus
 } from '../core/mihomoApi'
-import { setOperationMode } from '../simple/mode'
+import { isLocalProfile } from '../../shared/local-config'
 import { triggerSysProxy } from '../sys/sysproxy'
 import { coreLogPath } from '../utils/dirs'
 import { getProxyEgressStatus, setPreferWirelessForProxy } from '../sys/proxyEgress'
+import { setOperationMode } from './legacyMode'
 
 type ToolResult = {
   content: { type: 'text'; text: string }[]
@@ -136,8 +137,7 @@ export function registerTools(server: McpServer): void {
     },
     async () => {
       try {
-        const [appConfig, mihomoConfig, coreRunning, sysProxy, tun, profile] = await Promise.all([
-          getAppConfig(),
+        const [mihomoConfig, coreRunning, sysProxy, tun, profile] = await Promise.all([
           getControledMihomoConfig(),
           Promise.resolve(hasCoreProcess()),
           SysProxyStatus(),
@@ -159,7 +159,7 @@ export function registerTools(server: McpServer): void {
           systemProxyEnabled: sysProxy,
           tunEnabled: tun,
           kernelMode: mihomoConfig.mode ?? 'rule',
-          operationMode: appConfig.operationMode ?? 'standard',
+          operationMode: isLocalProfile(profile) ? 'simple' : 'standard',
           proxyEgress: await getProxyEgressStatus(),
           currentProfile: profile ? { id: profile.id, name: profile.name } : null
         })
@@ -742,7 +742,7 @@ export function registerTools(server: McpServer): void {
     async ({ patch }) => {
       try {
         if (
-          (await getAppConfig()).operationMode === 'simple' &&
+          isLocalProfile(await getCurrentProfileItem()) &&
           ('controlSniff' in patch || 'useNameserverPolicy' in patch || 'nameserverPolicy' in patch)
         ) {
           return errorResult('DNS policy and sniffer app settings require standard mode')
@@ -797,14 +797,22 @@ export function registerTools(server: McpServer): void {
   server.registerTool(
     'operation_mode_set',
     {
-      description: 'Switch configuration modes using the app migration and rollback flow.',
+      description:
+        'Legacy mode alias: simple selects a configured local profile; standard restores the saved subscription. Empty local profiles are rejected; import sources through the app first.',
       inputSchema: { mode: z.enum(['standard', 'simple']) },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true }
     },
     async ({ mode }) => {
       try {
         await setOperationMode(mode)
-        notifyRenderer('appConfigUpdated')
+        notifyRenderer(
+          'appConfigUpdated',
+          'profileConfigUpdated',
+          'controledMihomoConfigUpdated',
+          'localConfigUpdated',
+          'groupsUpdated',
+          'rulesUpdated'
+        )
         return jsonResult({ ok: true, operationMode: mode })
       } catch (e) {
         return errorResult(`Failed to switch operation mode: ${errorMessage(e)}`)

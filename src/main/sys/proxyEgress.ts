@@ -16,6 +16,7 @@ import { getProxyEgressSelection, setProxyEgressSelection } from '../core/proxyE
 import { mihomoWorkDir } from '../utils/dirs'
 import { createLogger } from '../utils/logger'
 import type { ProxyEgressSelection, ProxyEgressStatus } from '../../shared/proxyEgress'
+import { isLocalProfile } from '../../shared/local-config'
 import { getDefaultMihomoTunDevice } from '../../shared/appConfig'
 import { ProxyEgressController } from './proxyEgressController'
 import { proxyConnectionIds } from './proxyEgressPolicy'
@@ -46,10 +47,8 @@ export async function applyProxyEgressChange(
   try {
     const appConfig = await getAppConfig()
     const { current } = await getProfileConfig()
-    const ageSecretKey =
-      appConfig.operationMode === 'simple'
-        ? undefined
-        : (await getProfileItem(current))?.ageSecretKey
+    const item = await getProfileItem(current)
+    const ageSecretKey = isLocalProfile(item) ? undefined : item?.ageSecretKey
     await mkdir(mihomoWorkDir(), { recursive: true })
     await generateProfile(undefined, {
       outputPath: candidate,

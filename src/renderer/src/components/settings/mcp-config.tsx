@@ -5,7 +5,6 @@ import SettingItem from '@renderer/components/base/base-setting-item'
 import { Button, Chip, Input, Switch } from '@heroui/react'
 import { getMcpStatus } from '@renderer/utils/ipc'
 import { useAppConfig } from '@renderer/hooks/use-app-config'
-import debounce from '@renderer/utils/debounce'
 import { useTranslation } from 'react-i18next'
 import { DEFAULT_MCP_PORT } from '../../../../shared/appConfig'
 
@@ -14,6 +13,11 @@ const McpConfig: React.FC = () => {
   const { appConfig, patchAppConfig } = useAppConfig()
   const { mcpEnabled = true, mcpPort = DEFAULT_MCP_PORT, mcpToken = '' } = appConfig || {}
   const [portValue, setPortValue] = useState(mcpPort.toString())
+  const [tokenValue, setTokenValue] = useState(mcpToken)
+  useEffect(() => {
+    setPortValue(String(mcpPort))
+    setTokenValue(mcpToken)
+  }, [mcpPort, mcpToken])
   const [running, setRunning] = useState(false)
 
   useEffect(() => {
@@ -27,15 +31,15 @@ const McpConfig: React.FC = () => {
     return () => clearInterval(timer)
   }, [mcpEnabled, mcpPort])
 
-  const setPort = debounce(async (v: string) => {
+  const setPort = async (v: string) => {
     const port = parseInt(v, 10)
-    if (!Number.isInteger(port) || port <= 0 || port > 65535) return
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) return
     try {
       await patchAppConfig({ mcpPort: port })
     } catch (e) {
       toast.error(String(e))
     }
-  }, 500)
+  }
 
   const endpoint = `http://127.0.0.1:${mcpPort}/mcp`
   const clientConfig = JSON.stringify(
@@ -83,10 +87,11 @@ const McpConfig: React.FC = () => {
               size="sm"
               className="w-[60%]"
               value={portValue}
-              onValueChange={(v: string) => {
-                setPortValue(v)
-                setPort(v)
-              }}
+              type="number"
+              min={1024}
+              max={65535}
+              onValueChange={setPortValue}
+              onBlur={() => void setPort(portValue)}
             />
           </SettingItem>
           <SettingItem title={t('mcp.endpoint')} divider>
@@ -99,7 +104,19 @@ const McpConfig: React.FC = () => {
           </SettingItem>
           <SettingItem title={t('mcp.token')} divider>
             <div className="flex w-[60%] gap-2">
-              <Input size="sm" readOnly value={mcpToken} />
+              <Input
+                size="sm"
+                type="password"
+                value={tokenValue}
+                onValueChange={setTokenValue}
+                onBlur={async () => {
+                  try {
+                    await patchAppConfig({ mcpToken: tokenValue.trim() })
+                  } catch (e) {
+                    toast.error(String(e))
+                  }
+                }}
+              />
               <Button size="sm" color="primary" onPress={() => copy(mcpToken)}>
                 {t('mcp.copy')}
               </Button>

@@ -85,12 +85,19 @@ vi.mock('../core/mihomoApi', () => ({
   mihomoVersion: async () => ({ version: 'test-smart' })
 }))
 vi.mock('../core/dnsOverrideGuard', () => ({ setControlDns: mocks.setControlDns }))
-vi.mock('../simple/mode', () => ({ setOperationMode: mocks.setOperationMode }))
+vi.mock('./legacyMode', () => ({ setOperationMode: mocks.setOperationMode }))
 vi.mock('../sys/sysproxy', () => ({ triggerSysProxy: mocks.triggerSysProxy }))
 vi.mock('../sys/proxyEgress', () => ({
   setPreferWirelessForProxy: mocks.setPreferWirelessForProxy,
   getProxyEgressStatus: mocks.getProxyEgressStatus
 }))
+vi.mock('../window', () => ({ mainWindow: null }))
+vi.mock('../utils/ipc', () => ({
+  mcpCapabilities: [],
+  invokeIpcHandler: vi.fn(),
+  ipcHandlerRequiresConfirmation: () => false
+}))
+vi.mock('../utils/logger', () => ({ createLogger: () => ({ info: vi.fn(), warn: vi.fn() }) }))
 vi.mock('../utils/dirs', () => ({ coreLogPath: () => 'core.log' }))
 
 type Result = { content: { type: 'text'; text: string }[]; isError?: boolean }
@@ -200,7 +207,7 @@ describe('MCP configuration tools', () => {
     const schema = tools.get('app_patch_config')?.schema.patch
     expect(schema?.safeParse({ preferWirelessForProxy: true }).success).toBe(true)
     expect(schema?.safeParse({ preferWirelessForProxy: 'true' }).success).toBe(false)
-    appConfig.operationMode = 'simple'
+    mocks.getProfileItem.mockResolvedValue({ id: 'local', type: 'local' })
     const result = await call('app_patch_config', { patch: { preferWirelessForProxy: true } })
     expect(result.isError).not.toBe(true)
     expect(mocks.setPreferWirelessForProxy).toHaveBeenCalledWith(true)
@@ -376,6 +383,91 @@ describe('MCP configuration tools', () => {
       name: 'Profile 1',
       type: 'remote'
     })
+  })
+
+  it('preserves the configured MCP endpoint and token over HTTP', async () => {
+    const net = await import('node:net')
+    const probe = net.createServer()
+    const port = await new Promise<number>((resolve, reject) => {
+      probe.once('error', reject)
+      probe.listen(0, '127.0.0.1', () => {
+        const address = probe.address()
+        if (!address || typeof address === 'string') return reject(new Error('No test port'))
+        const port = address.port
+        probe.close(() => resolve(port))
+      })
+    })
+    const { syncMcpServer, stopMcpServer, getMcpStatus } = await import('./index')
+    const { getAppConfig } = await import('../config')
+    const { StreamableHTTPClientTransport } =
+      await import('@modelcontextprotocol/sdk/client/streamableHttp.js')
+    const endpoint = new URL(`http://127.0.0.1:${port}/mcp`)
+    const token = 'test-only-token'
+    const client = new Client({ name: 'http-compatibility-test', version: '1' })
+    try {
+      await syncMcpServer({
+        ...(await getAppConfig()),
+        mcpEnabled: true,
+        mcpPort: port,
+        mcpToken: token
+      })
+      expect(getMcpStatus()).toEqual({ running: true, port, token })
+      const denied = await fetch(endpoint, { method: 'POST' })
+      expect(denied.status).toBe(401)
+      await client.connect(
+        new StreamableHTTPClientTransport(endpoint, {
+          requestInit: { headers: { Authorization: `Bearer ${token}` } }
+        })
+      )
+      const result = await client.callTool({ name: 'app_get_status', arguments: {} })
+      expect(result.isError).not.toBe(true)
+      const capabilities = await client.callTool({ name: 'list_capabilities', arguments: {} })
+      expect(capabilities.isError).not.toBe(true)
+      await syncMcpServer({
+        ...(await getAppConfig()),
+        mcpEnabled: true,
+        mcpPort: port,
+        mcpToken: token
+      })
+      expect(getMcpStatus().port).toBe(port)
+    } finally {
+      await client.close()
+      await stopMcpServer()
+    }
+    expect(getMcpStatus().running).toBe(false)
+  })
+
+  it('serves official and existing MCP tools together without changing legacy calls', async () => {
+    const { createMcpServer } = await import('./index')
+    const server = createMcpServer()
+    const client = new Client({ name: 'compatibility-test', version: '1' })
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+    try {
+      await server.connect(serverTransport)
+      await client.connect(clientTransport)
+      const { tools } = await client.listTools()
+      const names = tools.map((tool) => tool.name)
+      expect(names).toEqual(
+        expect.arrayContaining([
+          'list_capabilities',
+          'get_state',
+          'restart_core',
+          'call',
+          'app_get_status',
+          'app_patch_config',
+          'operation_mode_set'
+        ])
+      )
+      expect(new Set(names).size).toBe(names.length)
+      const result = await client.callTool({ name: 'app_get_status', arguments: {} })
+      expect(result.isError).not.toBe(true)
+      const state = await client.callTool({ name: 'get_state', arguments: {} })
+      expect(state.isError).not.toBe(true)
+      expect(JSON.stringify(state)).not.toContain('mcp-secret')
+    } finally {
+      await client.close()
+      await server.close()
+    }
   })
 
   it('refuses to remove the current profile and removes an inactive remote profile', async () => {

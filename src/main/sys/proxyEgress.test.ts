@@ -180,9 +180,14 @@ describe('validated proxy egress application', () => {
     expect(mocks.reload).not.toHaveBeenCalled()
   })
 
-  it('does not load standard subscription credentials in simple mode', async () => {
-    mocks.simple = true
+  it('does not pass subscription credentials for a local profile', async () => {
+    mocks.profileItem.mockResolvedValue({ id: 'local', type: 'local', ageSecretKey: 'unused' })
     await applyProxyEgressChange(next, new AbortController().signal)
-    expect(mocks.profileItem).not.toHaveBeenCalled()
+    expect(mocks.check).toHaveBeenCalledWith(
+      expect.any(String),
+      'mihomo-smart',
+      undefined,
+      expect.any(Object)
+    )
   })
 })
