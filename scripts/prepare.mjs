@@ -4,6 +4,7 @@ import path from 'path'
 import zlib from 'zlib'
 import { extract } from 'tar'
 import { execSync } from 'child_process'
+import { buildSmartCore } from './build-smart-core.mjs'
 
 const cwd = process.cwd()
 const TEMP_DIR = path.join(cwd, 'node_modules/.temp')
@@ -520,7 +521,10 @@ const tasks = [
   },
   {
     name: 'mihomo-smart',
-    func: () => getLatestSmartVersion().then(() => resolveSidecar(mihomoSmart())),
+    func: () =>
+      platform === 'win32' && arch === 'x64'
+        ? buildSmartCore()
+        : getLatestSmartVersion().then(() => resolveSidecar(mihomoSmart())),
     retry: 5
   },
   { name: 'mmdb', func: resolveMmdb, retry: 5 },

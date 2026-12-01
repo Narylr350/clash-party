@@ -1,6 +1,7 @@
 # Validation
 
 - 提交前（仓库 hook 同款）：`pnpm run format:check && pnpm run lint:check && pnpm run typecheck`。
+- Smart 原生回归：`node scripts/build-smart-core.mjs` 执行相关 Go 测试与 `scripts/smart-core-regression.mjs`；隔离节点 A 的已有流正常，只拒绝新连接，要求新请求成功回退到 B，A 上旧流仍继续收到数据。反例可对旧二进制运行回归并加 `--expect-disconnect`。不使用真实订阅、不启用 TUN，不代替用户安装后的下载和长会话验收。
 - DNS 策略回归：开启覆写时清除订阅残留，覆盖空策略、订阅刷新和开关关闭；确认不改变原始订阅、流量规则和代理组。运行中通过 App MCP 应用后，分别验证国内外真实解析及 HTTPS 请求，不能仅检查 Fake-IP 返回速度。
 - 构建：`pnpm prepare --x64 && pnpm build:win --x64` 只产出 setup 安装包，不再生成 7z 免安装版；保留 `dist/` 中的旧安装包。冒烟测试仍可用 `win-unpacked` 下的 `PORTABLE` 标记隔离数据目录，避免触碰真实配置。
 - MCP 功能：opencode 侧能列出并调用工具；只读工具返回与 App UI 一致的数据；写工具改动后 App UI 同步、重启内核后设置保留（持久化闭环）。

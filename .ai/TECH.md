@@ -7,6 +7,8 @@
 - 模块边界：新增 `src/main/mcp/`（服务器与工具）；生命周期在 App 启动/退出时启停；设置页新增独立卡片，不改既有卡片逻辑。
 - 新增依赖：`@modelcontextprotocol/sdk`（经 pnpm 添加，不手改 lockfile）。
 - 交付：只生成 Windows NSIS 安装包，旧安装包留在 `dist/` 供回滚，不再生成免安装版；appId / 名称 / 配置目录不改（共用 `%APPDATA%\mihomo-party`，不同版本不能同时运行）。
+- Windows x64 Smart 固定在上游 `1348c4d2dee81f6941443b3d8b8a78a602b3d89c`，由 `scripts/build-smart-core.mjs` 校验源码、应用 `patches/mihomo-smart/` 补丁、编译并验证后生成 sidecar；`prepare --x64` 同样走此入口，不能覆盖成未修复的上游二进制。构建缓存与便携 Go 工具链位于忽略的 `temp/`。
+- Smart 换路、质量判定和目标分类只影响新连接，不关闭同目标下已有的传输；已损坏连接仍由自身错误结束。允许旧连接结束前短暂存在多个出口，不承诺强制单一 IP。保留内置目标固定和评分，不自动开启 LightGBM 或训练样本采集；旧的无效 `smartCoreStrategy` 字段启动时移除。
 - Windows 的“代理优先使用无线网络”由客户端出口选择器管理，默认关闭；仅在运行配置生成时绑定节点和代理集合，原始订阅、覆写、受控配置不写入动态网卡名。UI 与 MCP 共用应用层设置入口。
 
 已确认：fork 方案；只交付安装包、保留旧包回滚；只接 mcp-builder skill。

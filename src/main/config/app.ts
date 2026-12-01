@@ -52,6 +52,7 @@ export async function getAppConfig(force = false): Promise<IAppConfig> {
       const legacy = mergedConfig as unknown as Record<string, unknown>
       delete legacy.operationMode
       delete legacy.modeSelected
+      delete legacy.smartCoreStrategy
       mergedConfig.maxLogFileSize = normalizeMaxLogFileSizeMB(mergedConfig.maxLogFileSize)
       mergedConfig.yamlMaxAliasCount = normalizeYamlMaxAliasCount(mergedConfig.yamlMaxAliasCount)
       ensureMcpToken(mergedConfig)

@@ -9,6 +9,8 @@ files:
   - '!images/*'
   - '!scripts/*'
   - '!extra/*'
+  - '!temp{,/**/*}'
+  - '!patches{,/**/*}'
   - '!dist{,/**/*}'
   - '!tailwind.config.js'
   - '!postcss.config.js'
