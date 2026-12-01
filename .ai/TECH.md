@@ -3,6 +3,7 @@
 - 基于上游 `mihomo-party-org/clash-party`（fork，主线分支 `smart_core`，版本 2.0.5），沿用其 Electron + React + TypeScript + electron-vite + electron-builder 构建链。
 - MCP 服务器：内嵌 App 主进程的 TypeScript 模块，使用 `@modelcontextprotocol/sdk` 的 Streamable HTTP（stateless），仅监听 127.0.0.1，Bearer token 鉴权；端口与 token 存 App 配置，设置页可编辑/复制。官方四个工具与既有业务工具共用一个服务器；保留原端口、密钥和工具名。
 - 写入路径：只调用 App 现有函数（`patchAppConfig`、`patchControledMihomoConfig`、核心管理器、`mihomoApi` 等）；不直接读写配置文件、不直连内核写接口。
+- 标准模式同时开启 DNS 覆写和 DNS 策略时，最终配置完整替换订阅的 `nameserver-policy`，空策略也清除订阅残留；任一开关关闭时保留订阅策略。本地配置仍由自身 DNS 模块管理。
 - 模块边界：新增 `src/main/mcp/`（服务器与工具）；生命周期在 App 启动/退出时启停；设置页新增独立卡片，不改既有卡片逻辑。
 - 新增依赖：`@modelcontextprotocol/sdk`（经 pnpm 添加，不手改 lockfile）。
 - 交付：只生成 Windows NSIS 安装包，旧安装包留在 `dist/` 供回滚，不再生成免安装版；appId / 名称 / 配置目录不改（共用 `%APPDATA%\mihomo-party`，不同版本不能同时运行）。

@@ -12,6 +12,8 @@ type RuntimeFixture = { proxies: Record<string, unknown>[]; [key: string]: unkno
 const mocks = vi.hoisted(() => ({
   directory: '',
   simple: false,
+  controlDns: false,
+  useNameserverPolicy: true,
   base: {} as Record<string, unknown>
 }))
 vi.mock('electron', () => ({ BrowserWindow: { getAllWindows: () => [] } }))
@@ -31,7 +33,8 @@ vi.mock('../utils/dirs', () => ({
 vi.mock('../config', () => ({
   getAppConfig: async () => ({
     operationMode: mocks.simple ? 'simple' : 'standard',
-    controlDns: false,
+    controlDns: mocks.controlDns,
+    useNameserverPolicy: mocks.useNameserverPolicy,
     controlSniff: false
   }),
   getProfileConfig: async () => ({ current: 'current' }),
@@ -48,7 +51,7 @@ vi.mock('../config', () => ({
 }))
 vi.mock('./dnsOverrideGuard', () => ({
   evaluateDnsOverrideGuard: () => ({
-    controlDns: false,
+    controlDns: mocks.controlDns,
     autoDisabled: false,
     fingerprint: null,
     request: null
@@ -88,6 +91,8 @@ beforeEach(async () => {
   mocks.directory = await mkdtemp(path.join(tmpdir(), 'clash-compile-egress-'))
   await mkdir(mocks.directory, { recursive: true })
   mocks.simple = false
+  mocks.controlDns = false
+  mocks.useNameserverPolicy = true
   mocks.base = {
     proxies: [
       {
@@ -109,6 +114,52 @@ beforeEach(async () => {
 afterEach(async () => {
   setProxyEgressSelection(null)
   await rm(mocks.directory, { recursive: true, force: true })
+})
+
+describe('controlled DNS policy compilation', () => {
+  const inherited = { '+.google.com': 'https://1.1.1.1/dns-query' }
+  const policy = { 'geosite:cn': ['https://doh.pub/dns-query#DIRECT'] }
+
+  beforeEach(() => {
+    mocks.base.dns = {
+      enable: true,
+      nameserver: ['https://1.1.1.1/dns-query'],
+      'nameserver-policy': inherited
+    }
+  })
+
+  it('replaces subscription policies when controlled DNS policy is enabled', async () => {
+    mocks.controlDns = true
+    const source = structuredClone(mocks.base)
+    await generateProfile({ dns: { 'nameserver-policy': policy } })
+    const runtime = await getRuntimeConfig()
+    expect(runtime.dns?.['nameserver-policy']).toEqual(policy)
+    expect(mocks.base).toEqual(source)
+    expect(runtime.rules).toEqual(source.rules)
+    expect(runtime['proxy-groups']).toEqual(source['proxy-groups'])
+
+    mocks.base.dns = { 'nameserver-policy': { '+.github.com': inherited['+.google.com'] } }
+    await generateProfile({ dns: { 'nameserver-policy': policy } })
+    expect((await getRuntimeConfig()).dns?.['nameserver-policy']).toEqual(policy)
+  })
+
+  it('allows an empty controlled policy to clear inherited entries', async () => {
+    mocks.controlDns = true
+    await generateProfile({ dns: { 'nameserver-policy': {} } })
+    expect((await getRuntimeConfig()).dns?.['nameserver-policy']).toEqual({})
+  })
+
+  it('preserves subscription policies when DNS override is disabled', async () => {
+    await generateProfile({ dns: { 'nameserver-policy': policy } })
+    expect((await getRuntimeConfig()).dns?.['nameserver-policy']).toEqual(inherited)
+  })
+
+  it('preserves subscription policies when the policy override is disabled', async () => {
+    mocks.controlDns = true
+    mocks.useNameserverPolicy = false
+    await generateProfile({ dns: { 'nameserver-policy': policy } })
+    expect((await getRuntimeConfig()).dns?.['nameserver-policy']).toEqual(inherited)
+  })
 })
 
 describe.each(['standard', 'local'])('%s runtime egress compilation', (mode) => {

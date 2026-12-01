@@ -210,6 +210,14 @@ export async function generateProfile(
     delete controledMihomoConfig?.dns?.['nameserver-policy']
   }
 
+  if (controlDns && useNameserverPolicy) {
+    // 策略表属于受控 DNS；逐项合并会留下订阅中绕过代理的解析器。
+    currentProfile.dns = {
+      ...currentProfile.dns,
+      'nameserver-policy': structuredClone(controledMihomoConfig.dns?.['nameserver-policy'] ?? {})
+    }
+  }
+
   const profile = applyProxyEgress(
     deepMerge(currentProfile, controledMihomoConfig),
     egressSelection
