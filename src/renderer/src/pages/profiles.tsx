@@ -122,7 +122,8 @@ const Profiles: React.FC = () => {
   // bump per .cpx drop -> remount modal so it loads the new file even when open
   const [pluginDropSeq, setPluginDropSeq] = useState(0)
   const isUrlEmpty = url.trim() === ''
-  const sensors = useSensors(useSensor(PointerSensor))
+  // 按下即拖拽会吞掉卡片选择；移动超过阈值后才开始排序。
+  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 8 } }))
   const { data: subs = [], mutate: mutateSubs } = useSWR(
     useSubStore ? 'subStoreSubs' : undefined,
     useSubStore ? subStoreSubs : (): undefined => {}
